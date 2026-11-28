@@ -25,7 +25,6 @@ VERSAO="2.0"
 DIR="/opt/hublabel"
 ENV_FILE="$DIR/.env"
 PROJETO="hublabel"
-LICENCA_URL="https://licencas.hublabel.com.br"
 
 IMG_APP="ghcr.io/victoreder/hublabel-disparador:latest"
 IMG_REDIS="redis:7-alpine"
@@ -67,7 +66,7 @@ trap 'rm -rf "$TMP"; printf "\e[?25h"' EXIT
 ## ============================================================================
 
 LARGURA=62
-NOMES_PASSOS=("Domínios" "Supabase" "Tabelas" "Licença" "Seu sistema")
+NOMES_PASSOS=("Domínios" "Supabase" "Tabelas" "Seu sistema")
 TOTAL_PASSOS=${#NOMES_PASSOS[@]}
 QUADROS=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
 
@@ -719,7 +718,6 @@ detectar_versao_antiga() {
         preencher SUPABASE_URL "$(env_de "$tipo" "$nome" SUPABASE_URL)"
         preencher SUPABASE_SERVICE_ROLE_KEY "$(env_de "$tipo" "$nome" SUPABASE_SERVICE_ROLE_KEY)"
         preencher SUPABASE_ANON_KEY "$(env_de "$tipo" "$nome" SUPABASE_ANON_KEY)"
-        preencher LICENCA_EMAIL "$(env_de "$tipo" "$nome" LICENCA_EMAIL)"
         v="$(env_de "$tipo" "$nome" EVOLUTION_BASE_URL)"; preencher EVO_HOST_ANTIGO "${v:+$(host_de_url "$v")}"
         preencher EVOLUTION_API_KEY "$(env_de "$tipo" "$nome" EVOLUTION_API_KEY)"
         v="$(env_de "$tipo" "$nome" S3_PUBLIC_BASE_URL)"; preencher S3_HOST_ANTIGO "${v:+$(host_de_url "$v")}"
@@ -1182,7 +1180,7 @@ normalizar_supabase_url() {
     printf '%s' "$u"
 }
 
-## Host como o sistema calcula para a licença (porta padrão some)
+## Host do Supabase sem a porta padrão
 host_instalacao() {
     local h="${1#*://}"
     case "$1" in
@@ -1378,76 +1376,7 @@ passo_sql() {
     done
 }
 
-## ---------------------------------------------------------------- Passo 4: licença
-## Consulta o servidor de licenças do mesmo jeito que o sistema faz.
-## Retorna 0 = liberada, 1 = recusada (motivo em LICENCA_MOTIVO), 2 = servidor indisponível
-consultar_licenca() {
-    local host fingerprint corpo codigo payload json
-    host="$(host_instalacao "$SUPABASE_URL")"
-    fingerprint="$(printf 'hublabel:%s' "$host" | sha256sum | awk '{print $1}')"
-    corpo="$(printf '{"email":"%s","fingerprint":"%s","nonce":"%s","servico":"setup","versao":"setup-%s","instalacao":"%s","hostname":"%s"}' \
-        "$LICENCA_EMAIL" "$fingerprint" "$(aleatorio 16)" "$VERSAO" "$host" "$(hostname)")"
-    codigo="$(curl -s -o "$TMP/licenca" -w '%{http_code}' --max-time 20 -X POST \
-        -H 'content-type: application/json' -d "$corpo" "$LICENCA_URL/v1/validar")"
-    [ "$codigo" = "200" ] || return 2
-    payload="$(sed -n 's/.*"payload" *: *"\([^"]*\)".*/\1/p' "$TMP/licenca")"
-    json="$(printf '%s' "$payload" | base64 -d 2>/dev/null)"
-    [ -n "$json" ] || return 2
-    if printf '%s' "$json" | grep -q '"ok" *: *true'; then
-        return 0
-    fi
-    LICENCA_MOTIVO="$(printf '%s' "$json" | sed -n 's/.*"motivo" *: *"\([^"]*\)".*/\1/p')"
-    return 1
-}
-
-passo_licenca() {
-    cabecalho_passo 4 "LICENÇA"
-    texto "Informe o e-mail usado na compra do HubLabel."
-    echo -e "  ${amarelo}⚠  Cada licença vale para uma instalação.${reset}"
-    echo ""
-    while :; do
-        local e resp
-        perguntar e "E-mail da licença" "${LICENCA_EMAIL:-}" || return 1
-        e="${e,,}"
-        if ! [[ "$e" =~ ^[^@[:space:]\"\']+@[^@[:space:]\"\']+\.[^@[:space:]\"\']+$ ]]; then
-            falha "E-mail inválido."
-            continue
-        fi
-        LICENCA_EMAIL="$e"
-        LICENCA_MOTIVO=""
-        info "Verificando a licença..."
-        consultar_licenca
-        case $? in
-            0)
-                ok "Licença liberada!"
-                sleep 1
-                return 0
-                ;;
-            1)
-                falha "Licença não liberada: ${LICENCA_MOTIVO:-recusada}"
-                case "$LICENCA_MOTIVO" in
-                    *"sem licença"*) dica "Confira se é exatamente o e-mail da compra. Se estiver certo, fale com o suporte." ;;
-                    *) dica "Fale com o suporte do HubLabel." ;;
-                esac
-                echo ""
-                ;;
-            2)
-                falha "Não consegui falar com o servidor de licenças agora."
-                printf '%b' "  ${branco}Enter${reset} tentar de novo  ${cinza}•${reset}  ${branco}C${reset} continuar sem verificar  ${cinza}•${reset}  ${branco}0${reset} voltar: "
-                ler resp
-                resp="$(limpar "$resp")"
-                [ "$resp" = "0" ] && return 1
-                if [[ "$resp" =~ ^[cC] ]]; then
-                    aviso "O sistema verifica a licença sozinho quando subir."
-                    sleep 1
-                    return 0
-                fi
-                ;;
-        esac
-    done
-}
-
-## ---------------------------------------------------------------- Passo 5: seu sistema
+## ---------------------------------------------------------------- Passo 4: seu sistema
 ## Busca o login (Supabase Auth) pelo e-mail → imprime o id (vazio se não existe)
 ## É o Auth que define se a pessoa já tem senha; a tabela SAAS_Usuarios pode ter sobras.
 usuario_por_email() {
@@ -1472,7 +1401,7 @@ else:
 passo_acesso() {
     local sub=0
     while :; do
-        cabecalho_passo 5 "SEU SISTEMA"
+        cabecalho_passo 4 "SEU SISTEMA"
         if [ "$sub" = 0 ]; then
             texto "Qual nome você quer dar ao seu sistema?"
             dica "Ele aparece nas telas e na aba do navegador. Dá para mudar depois no painel."
@@ -1489,7 +1418,7 @@ passo_acesso() {
         echo ""
         local e
         while :; do
-            perguntar e "E-mail do administrador" "${ADMIN_EMAIL:-$LICENCA_EMAIL}" || { sub=0; continue 2; }
+            perguntar e "E-mail do administrador" "${ADMIN_EMAIL:-}" || { sub=0; continue 2; }
             e="${e,,}"
             if ! [[ "$e" =~ ^[^@[:space:]\"\']+@[^@[:space:]\"\']+\.[^@[:space:]\"\']+$ ]]; then
                 falha "E-mail inválido."
@@ -1508,7 +1437,7 @@ passo_acesso() {
 
 ## ---------------------------------------------------------------- Confirmação
 assistente() {
-    local passos=(passo_dominios passo_supabase passo_sql passo_licenca passo_acesso)
+    local passos=(passo_dominios passo_supabase passo_sql passo_acesso)
     local i r
     while :; do
         i=0
@@ -1533,7 +1462,6 @@ assistente() {
         abrir_bloco "SEU SISTEMA" "$roxo"
         item "Nome" "$NOME_SISTEMA"
         item "Administrador" "$ADMIN_EMAIL"
-        item "Licença" "$LICENCA_EMAIL"
         item "Supabase" "$SUPABASE_URL"
         fechar_bloco
         if [ "$MIGRACAO" = 1 ]; then
@@ -1608,7 +1536,7 @@ instalar_docker() {
 VARS_SALVAS=(MODO_DEPLOY MODO_ROTA PAINEL TRAEFIK_RESOLVER TRAEFIK_ENTRYPOINT TRAEFIK_REDE TRAEFIK_LABEL_REDE
     TRAEFIK_PASTA_ARQUIVOS REDE_INTERNA PORTA_APP PORTA_EVO PORTA_S3
     DOMINIO_BASE SUB_APP SUB_EVO SUB_S3 APP_HOST EVO_HOST S3_HOST
-    SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY LICENCA_EMAIL BACK_PATH NOME_SISTEMA ADMIN_EMAIL
+    SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY BACK_PATH NOME_SISTEMA ADMIN_EMAIL
     EVOLUTION_API_KEY POSTGRES_PASSWORD MINIO_ROOT_USER MINIO_ROOT_PASSWORD S3_ACCESS_KEY S3_SECRET_KEY
     EVO_EXTERNA S3_EXTERNO MINIO_SERVICO_EXT MANTER_N8N N8N_TRAEFIK_WEBHOOK N8N_TRAEFIK_EDITOR)
 
@@ -1768,7 +1696,6 @@ services:
     command: ["node", "src/all.js"]
     environment:
       NODE_ENV: "production"
-      LICENCA_EMAIL: "$LICENCA_EMAIL"
       SUPABASE_URL: "$SUPABASE_URL"
       SUPABASE_SERVICE_ROLE_KEY: "$SUPABASE_SERVICE_ROLE_KEY"
       SUPABASE_ANON_KEY: "$SUPABASE_ANON_KEY"
@@ -2106,7 +2033,7 @@ aguardar_sistema() {
         docker compose -f "$DIR/$PROJETO.yml" logs --tail 30 hublabel-app 2>&1 | tail -30
     fi
     echo ""
-    aviso "Problemas comuns: licença (e-mail errado ou já usada) e chaves do Supabase."
+    aviso "Problema comum: chaves do Supabase."
     aviso "Depois de corrigir, rode o setup de novo e escolha \"Refazer a configuração\"."
     return 1
 }
