@@ -12361,6 +12361,13 @@ alter table public."SAAS_Personalizacao" add column if not exists "cancelamentoT
 alter table public."SAAS_Personalizacao" add column if not exists "cancelamentoLink"     text; -- página de cancelamento da plataforma
 alter table public."SAAS_Personalizacao" add column if not exists "cancelamentoTelefone" text; -- só dígitos (wa.me com mensagem pronta)
 
+-- Textos da tela de login (Admin → Personalização → Página de Login). Vazio (null) = texto padrão.
+alter table public."SAAS_Personalizacao" add column if not exists "loginTitulo"         text; -- título acima do formulário
+alter table public."SAAS_Personalizacao" add column if not exists "loginSubtitulo"      text; -- subtítulo acima do formulário
+alter table public."SAAS_Personalizacao" add column if not exists "loginPainelTitulo"   text; -- título do painel lateral
+alter table public."SAAS_Personalizacao" add column if not exists "loginPainelDestaque" text; -- final do título, na cor principal ('' = sem destaque)
+alter table public."SAAS_Personalizacao" add column if not exists "loginPainelTexto"    text; -- texto do painel lateral
+
 -- Só o backend (service_role) lê/escreve; o navegador não acessa a tabela.
 alter table public."SAAS_Personalizacao" enable row level security;
 
