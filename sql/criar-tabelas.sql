@@ -6998,6 +6998,8 @@
   ALTER TABLE public."SAAS_Disparos" ADD COLUMN IF NOT EXISTS "idEtiquetas" BIGINT[];
   ALTER TABLE public."SAAS_Disparos" ADD COLUMN IF NOT EXISTS "NomeDisparo" TEXT;
   ALTER TABLE public."SAAS_Disparos" ADD COLUMN IF NOT EXISTS "mostrarMensagem" BOOLEAN NOT NULL DEFAULT true;
+  -- Disparo criado a partir de um template de disparo (SAAS_Templates_Disparo); NULL = mensagens escritas na hora.
+  ALTER TABLE public."SAAS_Disparos" ADD COLUMN IF NOT EXISTS "idTemplateDisparo" BIGINT;
 
   DO $$
   BEGIN
@@ -7116,7 +7118,35 @@
     v_limit_plan bigint; v_used_month bigint; v_to_send bigint; v_total_after bigint;
     v_month_start timestamptz := (date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo');
     v_next_month timestamptz := ((date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') + interval '1 month') AT TIME ZONE 'America/Sao_Paulo');
+    v_tpl_id bigint := CASE WHEN (p_payload #>> '{settings,templateDisparoId}') ~ '^\d+$' THEN (p_payload #>> '{settings,templateDisparoId}')::bigint END;
+    v_tpl_mensagens jsonb; v_tpl_regras jsonb; v_bloquear_personalizado boolean := false;
   BEGIN
+    -- Template de disparo: mensagens (e regras, se o template tiver) vêm do banco, não do payload.
+    -- Com "bloquear disparos personalizados" ligado na conta, só se dispara com template.
+    SELECT COALESCE(c."bloquearDisparosPersonalizados", false) INTO v_bloquear_personalizado FROM public."SAAS_Contas" c WHERE c.id = v_conta_id;
+    IF v_tpl_id IS NOT NULL THEN
+      SELECT t.mensagens, t.regras INTO v_tpl_mensagens, v_tpl_regras
+      FROM public."SAAS_Templates_Disparo" t WHERE t.id = v_tpl_id AND t."contaId" = v_conta_id;
+      IF NOT FOUND THEN RAISE EXCEPTION 'template de disparo % não encontrado para a conta', v_tpl_id USING ERRCODE='P0001'; END IF;
+      v_messages := ARRAY(SELECT m FROM jsonb_array_elements(COALESCE(v_tpl_mensagens,'[]'::jsonb)) m);
+      v_msg_count := COALESCE(array_length(v_messages, 1), 0);
+      IF jsonb_typeof(v_tpl_regras) = 'object' THEN
+        v_interval_min := COALESCE((v_tpl_regras->>'intervalMin')::int, v_interval_min);
+        v_interval_max := COALESCE((v_tpl_regras->>'intervalMax')::int, v_interval_max);
+        v_pause_after := COALESCE((v_tpl_regras->>'pauseAfterMessages')::int, v_pause_after);
+        v_pause_minutes := COALESCE((v_tpl_regras->>'pauseMinutes')::int, v_pause_minutes);
+        v_start_time := COALESCE((v_tpl_regras->>'startTime')::time, v_start_time);
+        v_end_time := COALESCE((v_tpl_regras->>'endTime')::time, v_end_time);
+        IF jsonb_typeof(v_tpl_regras->'selectedDays') = 'array' THEN
+          v_days := COALESCE(ARRAY(SELECT CASE WHEN dtxt='0' THEN 7 ELSE dtxt::int END FROM jsonb_array_elements_text(v_tpl_regras->'selectedDays') WITH ORDINALITY AS t(dtxt,ord) WHERE dtxt ~ '^\d+$' ORDER BY ord), array[]::int[]);
+        END IF;
+      END IF;
+    ELSIF v_bloquear_personalizado THEN
+      RAISE EXCEPTION 'Esta conta só permite disparos com template de disparo' USING ERRCODE='P0001';
+    END IF;
+    IF v_msg_count = 0 THEN
+      RAISE EXCEPTION 'mensagens não pode ser vazio' USING ERRCODE='P0001';
+    END IF;
     v_cur_ts := f_next_valid_time(v_schedule_base, v_start_time, v_end_time, v_days);
     SELECT p."qntDisparos"::bigint INTO v_limit_plan FROM public."SAAS_Contas" conta LEFT JOIN public."SAAS_Planos" p ON p.id = conta.plano WHERE conta.id = v_conta_id;
     IF v_limit_plan IS NOT NULL THEN
@@ -7162,8 +7192,8 @@
       v_total_after := v_used_month + v_to_send;
       IF v_total_after > v_limit_plan THEN RAISE EXCEPTION 'limite atingido: % usados + % a enviar = %, limite = %', v_used_month, v_to_send, v_total_after, v_limit_plan USING ERRCODE='P0001'; END IF;
     END IF;
-    INSERT INTO public."SAAS_Disparos" ("NomeDisparo","Mensagens","TipoDisparo","TotalDisparos","MensagensDisparadas","StatusDisparo","contaId","idEtiquetas","idConexoes","intervaloMin","intervaloMax","PausaAposMensagens","PausaMinutos","StartTime","EndTime","DiasSelecionados","DataAgendamento","mostrarMensagem")
-    VALUES (v_nome_disparo,v_messages,'Individual',0,0,'Aguardando',v_conta_id,v_etiqueta_ids,v_conn_ids,v_interval_min,v_interval_max,v_pause_after,v_pause_minutes,v_start_time,v_end_time,v_days::smallint[],CASE WHEN p_payload #>> '{settings,scheduleData}' IS NOT NULL THEN v_schedule_base ELSE NULL END,v_mostrar_mensagem)
+    INSERT INTO public."SAAS_Disparos" ("NomeDisparo","Mensagens","TipoDisparo","TotalDisparos","MensagensDisparadas","StatusDisparo","contaId","idEtiquetas","idConexoes","intervaloMin","intervaloMax","PausaAposMensagens","PausaMinutos","StartTime","EndTime","DiasSelecionados","DataAgendamento","mostrarMensagem","idTemplateDisparo")
+    VALUES (v_nome_disparo,v_messages,'Individual',0,0,'Aguardando',v_conta_id,v_etiqueta_ids,v_conn_ids,v_interval_min,v_interval_max,v_pause_after,v_pause_minutes,v_start_time,v_end_time,v_days::smallint[],CASE WHEN p_payload #>> '{settings,scheduleData}' IS NOT NULL THEN v_schedule_base ELSE NULL END,v_mostrar_mensagem,v_tpl_id)
     RETURNING id INTO v_disparo_id;
     FOR rec_cont IN
       WITH etiqueta_contatos AS (
@@ -7295,6 +7325,7 @@
     v_pending_total int := 0;
     v_first_pending_ts timestamptz := NULL;
     v_old_status text := NULL;
+    v_tpl_id bigint; v_tpl_regras jsonb; v_bloquear_personalizado boolean := false; v_disp record;
   BEGIN
     IF v_disparo_id IS NULL OR v_conta_id IS NULL THEN
       RAISE EXCEPTION 'idDisparo e userId são obrigatórios' USING ERRCODE='P0001';
@@ -7309,6 +7340,29 @@
       AND d."contaId" = v_conta_id;
     IF NOT FOUND THEN
       RAISE EXCEPTION 'disparo % não encontrado para a conta', v_disparo_id USING ERRCODE='P0001';
+    END IF;
+
+    -- Disparo de template (ou conta que bloqueia disparos personalizados): as mensagens não mudam na edição;
+    -- se o template tem regras próprias, intervalo, pausa, horário e dias também ficam como estão.
+    SELECT d."idTemplateDisparo", d."Mensagens", d."intervaloMin", d."intervaloMax", d."PausaAposMensagens", d."PausaMinutos", d."StartTime", d."EndTime", d."DiasSelecionados"
+      INTO v_disp FROM public."SAAS_Disparos" d WHERE d.id = v_disparo_id;
+    v_tpl_id := v_disp."idTemplateDisparo";
+    SELECT COALESCE(c."bloquearDisparosPersonalizados", false) INTO v_bloquear_personalizado FROM public."SAAS_Contas" c WHERE c.id = v_conta_id;
+    IF (v_tpl_id IS NOT NULL OR v_bloquear_personalizado) AND COALESCE(array_length(v_disp."Mensagens", 1), 0) > 0 THEN
+      v_messages := v_disp."Mensagens";
+      v_msg_count := array_length(v_messages, 1);
+    END IF;
+    IF v_tpl_id IS NOT NULL THEN
+      SELECT t.regras INTO v_tpl_regras FROM public."SAAS_Templates_Disparo" t WHERE t.id = v_tpl_id;
+      IF jsonb_typeof(v_tpl_regras) = 'object' THEN
+        v_interval_min := COALESCE(v_disp."intervaloMin", v_interval_min);
+        v_interval_max := COALESCE(v_disp."intervaloMax", v_interval_max);
+        v_pause_after := COALESCE(v_disp."PausaAposMensagens", v_pause_after);
+        v_pause_minutes := COALESCE(v_disp."PausaMinutos", v_pause_minutes);
+        v_start_time := COALESCE(v_disp."StartTime", v_start_time);
+        v_end_time := COALESCE(v_disp."EndTime", v_end_time);
+        v_days := COALESCE(v_disp."DiasSelecionados"::int[], v_days);
+      END IF;
     END IF;
 
     IF COALESCE(cardinality(v_conn_ids), 0) > 0 THEN
@@ -13069,6 +13123,23 @@ CREATE TABLE IF NOT EXISTS public."SAAS_Templates_Disparo" (
   CONSTRAINT "SAAS_Templates_Disparo_mensagens_array" CHECK (jsonb_typeof(mensagens) = 'array')
 );
 CREATE INDEX IF NOT EXISTS "idx_Templates_Disparo_contaId" ON public."SAAS_Templates_Disparo"("contaId");
+-- Regras do disparo opcionais no template (intervalMin, intervalMax, pauseAfterMessages, pauseMinutes,
+-- startTime, endTime, selectedDays). NULL = quem dispara escolhe.
+ALTER TABLE public."SAAS_Templates_Disparo" ADD COLUMN IF NOT EXISTS regras JSONB;
+
+-- Conta que só dispara (API não oficial, individual) com template de disparo.
+ALTER TABLE public."SAAS_Contas" ADD COLUMN IF NOT EXISTS "bloquearDisparosPersonalizados" BOOLEAN NOT NULL DEFAULT false;
+
+CREATE OR REPLACE FUNCTION public.f_salvar_bloqueio_disparos_personalizados(p_conta_id uuid, p_bloquear boolean)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+  IF NOT public.is_admin(p_conta_id) AND NOT public.is_super_admin() THEN RETURN false; END IF;
+  UPDATE public."SAAS_Contas" SET "bloquearDisparosPersonalizados" = COALESCE(p_bloquear, false) WHERE id = p_conta_id;
+  RETURN FOUND;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.f_salvar_bloqueio_disparos_personalizados(uuid, boolean) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.f_salvar_bloqueio_disparos_personalizados(uuid, boolean) TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.f_templates_disparo_touch_updated_at()
 RETURNS trigger LANGUAGE plpgsql AS $$
