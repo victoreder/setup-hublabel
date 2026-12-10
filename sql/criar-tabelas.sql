@@ -791,6 +791,17 @@
       END IF;
     END IF;
   END$$;
+  -- horarioIncerto: created_at é a hora de chegada, não a de envio (o webhook não trouxe um
+  -- horário confiável — ex.: mensagem enviada pelo próprio número de outro aparelho).
+  DO $$
+  BEGIN
+    IF to_regclass('public."SAAS_Mensagens"') IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND LOWER(table_name) = 'saas_mensagens' AND column_name = 'horarioIncerto'
+    ) THEN
+      ALTER TABLE public."SAAS_Mensagens" ADD COLUMN "horarioIncerto" BOOLEAN NOT NULL DEFAULT false;
+    END IF;
+  END$$;
   -- Padrão: coluna de data em snake_case (alinhado ao restante do schema)
   DO $$
   BEGIN
@@ -3623,6 +3634,11 @@
   END;
   $$;
 
+  -- Assinatura antiga (sem horário de envio): removida para não haver overload ambíguo.
+  DROP FUNCTION IF EXISTS public.f_ingestao_mensagem_internal(
+    bigint, text, text, text, boolean, text, text, text, text, boolean, text, text
+  );
+
   CREATE OR REPLACE FUNCTION public.f_ingestao_mensagem_internal(
     p_conexao_id bigint,
     p_telefone text,
@@ -3635,13 +3651,18 @@
     p_message_evolution_id text DEFAULT NULL,
     p_apagada boolean DEFAULT false,
     p_mensagem_respondida text DEFAULT NULL,
-    p_lid text DEFAULT NULL
+    p_lid text DEFAULT NULL,
+    -- Horário real de envio (vem do webhook). NULL = desconhecido: grava a chegada e marca a linha.
+    p_created_at timestamptz DEFAULT NULL,
+    p_horario_incerto boolean DEFAULT false
   )
   RETURNS jsonb
   LANGUAGE plpgsql
   AS $$
   DECLARE
     v_conta_id uuid;
+    v_created_at timestamptz;
+    v_horario_incerto boolean;
     v_telefone_input text;
     v_lid_input text;
     v_is_lid boolean := false;
@@ -3864,15 +3885,22 @@
         v_contato_id, p_conexao_id;
     END IF;
 
+    -- Nunca no futuro: horário adiante do relógio do banco não é confiável.
+    v_created_at := CASE WHEN p_created_at IS NOT NULL AND p_created_at <= now() + interval '1 minute'
+                         THEN LEAST(p_created_at, now()) END;
+    v_horario_incerto := v_created_at IS NULL AND (COALESCE(p_horario_incerto, false) OR p_created_at IS NOT NULL);
+
     INSERT INTO public."SAAS_Mensagens" (
       "contaId", "conexaoId", "conversaId", mensagem, "tipoMensagem", "arquivoUrl",
-      "fromMe", apagada, "messageEvolutionId", "mensagemRespondida", enviada, "IA"
+      "fromMe", apagada, "messageEvolutionId", "mensagemRespondida", enviada, "IA",
+      created_at, "horarioIncerto"
     )
     VALUES (
       v_conta_id, p_conexao_id, v_conversa_id, NULLIF(trim(COALESCE(p_mensagem, '')), ''),
       trim(p_tipo_mensagem), NULLIF(trim(COALESCE(p_arquivo_url, '')), ''),
       COALESCE(p_from_me, false), COALESCE(p_apagada, false), NULLIF(trim(COALESCE(p_message_evolution_id, '')), ''),
-      NULLIF(trim(COALESCE(p_mensagem_respondida, '')), ''), true, NULL
+      NULLIF(trim(COALESCE(p_mensagem_respondida, '')), ''), true, NULL,
+      COALESCE(v_created_at, now()), v_horario_incerto
     )
     ON CONFLICT DO NOTHING
     RETURNING id INTO v_mensagem_id;
@@ -3975,6 +4003,8 @@
     v_apagada boolean;
     v_mensagem_respondida text;
     v_lid text;
+    v_created_at timestamptz;
+    v_horario_incerto boolean;
     v_resultado jsonb;
     v_contato_id bigint;
     v_contato_criado boolean;
@@ -4008,6 +4038,13 @@
     v_apagada := COALESCE((v_data->>'apagada')::boolean, false);
     v_mensagem_respondida := v_data->>'mensagemRespondida';
     v_lid := NULLIF(COALESCE(v_data->>'lid', ''), '');
+    v_horario_incerto := COALESCE((v_data->>'horarioIncerto')::boolean, false);
+    BEGIN
+      v_created_at := NULLIF(trim(COALESCE(v_data->>'createdAt', '')), '')::timestamptz;
+    EXCEPTION WHEN OTHERS THEN
+      v_created_at := NULL;
+      v_horario_incerto := true;
+    END;
 
     -- Chama a função original
     v_resultado := public.f_ingestao_mensagem_internal(
@@ -4022,7 +4059,9 @@
       v_message_evolution_id,
       v_apagada,
       v_mensagem_respondida,
-      v_lid
+      v_lid,
+      v_created_at,
+      v_horario_incerto
     );
 
     RETURN v_resultado;
