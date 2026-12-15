@@ -5374,7 +5374,7 @@
   LEFT JOIN (SELECT "contaId", COUNT(*) AS total_conexoes FROM public."SAAS_Conexões" GROUP BY "contaId") cx ON cx."contaId" = c.id
   LEFT JOIN (SELECT "contaId", COUNT(*) AS total_contatos FROM public."SAAS_Contatos" GROUP BY "contaId") ct ON ct."contaId" = c.id
   LEFT JOIN (SELECT h."contaId" AS uid, COUNT(*) AS total_disparos FROM public."SAAS_Detalhes_Disparos" d JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo"
-    WHERE d."dataEnvio" >= date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AND d."dataEnvio" < (date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') + '1 mon'::interval)
+    WHERE d."dataEnvio" >= (date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo') AND d."dataEnvio" < ((date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') + '1 mon'::interval) AT TIME ZONE 'America/Sao_Paulo')
     GROUP BY h."contaId") dd ON dd.uid = c.id
   LEFT JOIN (SELECT q."contaId" AS uid, COUNT(*) AS total_quadros FROM public."SAAS_Quadros" q GROUP BY q."contaId") qd ON qd.uid = c.id
   LEFT JOIN (SELECT "SAAS_AgentesIA"."contaId" AS uid, COUNT(*) AS total_agentes FROM public."SAAS_AgentesIA" GROUP BY "contaId") ag ON ag.uid = c.id
