@@ -369,6 +369,8 @@
 
   -- Adicionar coluna email (criador da conta) e popular a partir de "Email" antes de dropar (só se "Email" ainda existir)
   ALTER TABLE public."SAAS_Contas" ADD COLUMN IF NOT EXISTS email TEXT;
+  -- Resetar disparos (painel admin): a contagem do mês só considera envios a partir deste instante
+  ALTER TABLE public."SAAS_Contas" ADD COLUMN IF NOT EXISTS "disparosResetadosEm" TIMESTAMPTZ;
   DO $$
   BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'SAAS_Contas' AND column_name = 'Email') THEN
@@ -5374,7 +5376,8 @@
   LEFT JOIN (SELECT "contaId", COUNT(*) AS total_conexoes FROM public."SAAS_Conexões" GROUP BY "contaId") cx ON cx."contaId" = c.id
   LEFT JOIN (SELECT "contaId", COUNT(*) AS total_contatos FROM public."SAAS_Contatos" GROUP BY "contaId") ct ON ct."contaId" = c.id
   LEFT JOIN (SELECT h."contaId" AS uid, COUNT(*) AS total_disparos FROM public."SAAS_Detalhes_Disparos" d JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo"
-    WHERE d."dataEnvio" >= (date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo') AND d."dataEnvio" < ((date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') + '1 mon'::interval) AT TIME ZONE 'America/Sao_Paulo')
+    JOIN public."SAAS_Contas" cr ON cr.id = h."contaId"
+    WHERE d."dataEnvio" >= GREATEST(date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo', cr."disparosResetadosEm") AND d."dataEnvio" < ((date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') + '1 mon'::interval) AT TIME ZONE 'America/Sao_Paulo')
     GROUP BY h."contaId") dd ON dd.uid = c.id
   LEFT JOIN (SELECT q."contaId" AS uid, COUNT(*) AS total_quadros FROM public."SAAS_Quadros" q GROUP BY q."contaId") qd ON qd.uid = c.id
   LEFT JOIN (SELECT "SAAS_AgentesIA"."contaId" AS uid, COUNT(*) AS total_agentes FROM public."SAAS_AgentesIA" GROUP BY "contaId") ag ON ag.uid = c.id
@@ -7189,7 +7192,7 @@
     v_cur_ts := f_next_valid_time(v_schedule_base, v_start_time, v_end_time, v_days);
     SELECT p."qntDisparos"::bigint INTO v_limit_plan FROM public."SAAS_Contas" conta LEFT JOIN public."SAAS_Planos" p ON p.id = conta.plano WHERE conta.id = v_conta_id;
     IF v_limit_plan IS NOT NULL THEN
-      SELECT COALESCE(COUNT(*),0)::bigint INTO v_used_month FROM public."SAAS_Detalhes_Disparos" d JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo" WHERE h."contaId" = v_conta_id AND d."dataEnvio" >= v_month_start AND d."dataEnvio" < v_next_month;
+      SELECT COALESCE(COUNT(*),0)::bigint INTO v_used_month FROM public."SAAS_Detalhes_Disparos" d JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo" WHERE h."contaId" = v_conta_id AND d."dataEnvio" >= GREATEST(v_month_start, (SELECT cr."disparosResetadosEm" FROM public."SAAS_Contas" cr WHERE cr.id = v_conta_id)) AND d."dataEnvio" < v_next_month;
       WITH etiqueta_contatos AS (
         SELECT DISTINCT c.id, c.telefone
         FROM public."SAAS_Contatos" c
@@ -7939,7 +7942,7 @@
 
     SELECT p."qntDisparos"::bigint INTO v_limit_plan FROM public."SAAS_Contas" conta LEFT JOIN public."SAAS_Planos" p ON p.id = conta.plano WHERE conta.id = v_conta_id;
     IF v_limit_plan IS NOT NULL THEN
-      SELECT COALESCE(COUNT(*),0)::bigint INTO v_used_month FROM public."SAAS_Detalhes_Disparos" d JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo" WHERE h."contaId" = v_conta_id AND d."dataEnvio" >= v_month_start AND d."dataEnvio" < v_next_month;
+      SELECT COALESCE(COUNT(*),0)::bigint INTO v_used_month FROM public."SAAS_Detalhes_Disparos" d JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo" WHERE h."contaId" = v_conta_id AND d."dataEnvio" >= GREATEST(v_month_start, (SELECT cr."disparosResetadosEm" FROM public."SAAS_Contas" cr WHERE cr.id = v_conta_id)) AND d."dataEnvio" < v_next_month;
       WITH etiqueta_grupos AS (
         SELECT DISTINCT c.id, (c.variaveis->>'whatsappId') AS wid
         FROM public."SAAS_Contatos" c
@@ -10095,7 +10098,7 @@
       FROM public."SAAS_Detalhes_Disparos" d
       JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo"
       WHERE h."contaId" = v_conta_id
-        AND d."dataEnvio" >= v_month_start
+        AND d."dataEnvio" >= GREATEST(v_month_start, (SELECT cr."disparosResetadosEm" FROM public."SAAS_Contas" cr WHERE cr.id = v_conta_id))
         AND d."dataEnvio" < v_next_month;
 
       v_total_after := v_used_month + v_to_send;
@@ -10425,7 +10428,7 @@
       FROM public."SAAS_Detalhes_Disparos" d
       JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo"
       WHERE h."contaId" = v_conta_id
-        AND d."dataEnvio" >= v_month_start
+        AND d."dataEnvio" >= GREATEST(v_month_start, (SELECT cr."disparosResetadosEm" FROM public."SAAS_Contas" cr WHERE cr.id = v_conta_id))
         AND d."dataEnvio" < v_next_month;
 
       v_total_after := v_used_month + v_to_send;
