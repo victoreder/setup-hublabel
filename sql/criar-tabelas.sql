@@ -5377,7 +5377,7 @@
   LEFT JOIN (SELECT "contaId", COUNT(*) AS total_contatos FROM public."SAAS_Contatos" GROUP BY "contaId") ct ON ct."contaId" = c.id
   LEFT JOIN (SELECT h."contaId" AS uid, COUNT(*) AS total_disparos FROM public."SAAS_Detalhes_Disparos" d JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo"
     JOIN public."SAAS_Contas" cr ON cr.id = h."contaId"
-    WHERE d."dataEnvio" >= GREATEST(date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo', cr."disparosResetadosEm") AND d."dataEnvio" < ((date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') + '1 mon'::interval) AT TIME ZONE 'America/Sao_Paulo')
+    WHERE d."Status" = 'sent' AND d."dataEnvio" >= GREATEST(date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo', cr."disparosResetadosEm") AND d."dataEnvio" < ((date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') + '1 mon'::interval) AT TIME ZONE 'America/Sao_Paulo')
     GROUP BY h."contaId") dd ON dd.uid = c.id
   LEFT JOIN (SELECT q."contaId" AS uid, COUNT(*) AS total_quadros FROM public."SAAS_Quadros" q GROUP BY q."contaId") qd ON qd.uid = c.id
   LEFT JOIN (SELECT "SAAS_AgentesIA"."contaId" AS uid, COUNT(*) AS total_agentes FROM public."SAAS_AgentesIA" GROUP BY "contaId") ag ON ag.uid = c.id
@@ -7121,6 +7121,32 @@
 
   GRANT EXECUTE ON FUNCTION public.f_excluir_etiqueta(bigint, uuid) TO authenticated;
 
+  -- Disparos usados no mês (limite do plano, qntDisparos).
+  -- Conta só mensagens já enviadas ("Status" = 'sent'), do início do mês em Brasília ou do último
+  -- "Resetar Disparos" da conta (SAAS_Contas."disparosResetadosEm"), o que vier depois.
+  -- p_incluir_pendentes = true soma também as mensagens agendadas que ainda vão sair este mês
+  -- (pending/processing de disparos não cancelados nem finalizados): usado ao criar um disparo, para
+  -- que agendamentos não passem do limite. A tela (vw_Contas_Com_Plano) mostra só os enviados.
+  CREATE OR REPLACE FUNCTION public.f_disparos_usados_mes(p_conta_id uuid, p_incluir_pendentes boolean DEFAULT false)
+  RETURNS bigint LANGUAGE sql STABLE SET search_path = public AS $function$
+    SELECT COUNT(*)::bigint
+    FROM public."SAAS_Detalhes_Disparos" d
+    JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo"
+    WHERE h."contaId" = p_conta_id
+      AND d."dataEnvio" >= GREATEST(
+        date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo',
+        (SELECT cr."disparosResetadosEm" FROM public."SAAS_Contas" cr WHERE cr.id = p_conta_id))
+      AND d."dataEnvio" < ((date_trunc('month', now() AT TIME ZONE 'America/Sao_Paulo') + interval '1 month') AT TIME ZONE 'America/Sao_Paulo')
+      AND (
+        d."Status" = 'sent'
+        OR (p_incluir_pendentes
+            AND d."Status" IN ('pending', 'processing')
+            AND lower(COALESCE(h."StatusDisparo", '')) NOT IN ('cancelado', 'finalizado'))
+      );
+  $function$;
+  REVOKE ALL ON FUNCTION public.f_disparos_usados_mes(uuid, boolean) FROM PUBLIC, anon;
+  GRANT EXECUTE ON FUNCTION public.f_disparos_usados_mes(uuid, boolean) TO authenticated;
+
   -- create_disparo e create_disparo_grupo (modelo etiquetas)
   CREATE OR REPLACE FUNCTION public.create_disparo(p_payload jsonb)
   RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $function$
@@ -7192,7 +7218,7 @@
     v_cur_ts := f_next_valid_time(v_schedule_base, v_start_time, v_end_time, v_days);
     SELECT p."qntDisparos"::bigint INTO v_limit_plan FROM public."SAAS_Contas" conta LEFT JOIN public."SAAS_Planos" p ON p.id = conta.plano WHERE conta.id = v_conta_id;
     IF v_limit_plan IS NOT NULL THEN
-      SELECT COALESCE(COUNT(*),0)::bigint INTO v_used_month FROM public."SAAS_Detalhes_Disparos" d JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo" WHERE h."contaId" = v_conta_id AND d."dataEnvio" >= GREATEST(v_month_start, (SELECT cr."disparosResetadosEm" FROM public."SAAS_Contas" cr WHERE cr.id = v_conta_id)) AND d."dataEnvio" < v_next_month;
+      v_used_month := public.f_disparos_usados_mes(v_conta_id, true);
       WITH etiqueta_contatos AS (
         SELECT DISTINCT c.id, c.telefone
         FROM public."SAAS_Contatos" c
@@ -7942,7 +7968,7 @@
 
     SELECT p."qntDisparos"::bigint INTO v_limit_plan FROM public."SAAS_Contas" conta LEFT JOIN public."SAAS_Planos" p ON p.id = conta.plano WHERE conta.id = v_conta_id;
     IF v_limit_plan IS NOT NULL THEN
-      SELECT COALESCE(COUNT(*),0)::bigint INTO v_used_month FROM public."SAAS_Detalhes_Disparos" d JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo" WHERE h."contaId" = v_conta_id AND d."dataEnvio" >= GREATEST(v_month_start, (SELECT cr."disparosResetadosEm" FROM public."SAAS_Contas" cr WHERE cr.id = v_conta_id)) AND d."dataEnvio" < v_next_month;
+      v_used_month := public.f_disparos_usados_mes(v_conta_id, true);
       WITH etiqueta_grupos AS (
         SELECT DISTINCT c.id, (c.variaveis->>'whatsappId') AS wid
         FROM public."SAAS_Contatos" c
@@ -10094,12 +10120,7 @@
     WHERE conta.id = v_conta_id;
 
     IF v_limit_plan IS NOT NULL THEN
-      SELECT COALESCE(COUNT(*), 0)::bigint INTO v_used_month
-      FROM public."SAAS_Detalhes_Disparos" d
-      JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo"
-      WHERE h."contaId" = v_conta_id
-        AND d."dataEnvio" >= GREATEST(v_month_start, (SELECT cr."disparosResetadosEm" FROM public."SAAS_Contas" cr WHERE cr.id = v_conta_id))
-        AND d."dataEnvio" < v_next_month;
+      v_used_month := public.f_disparos_usados_mes(v_conta_id, true);
 
       v_total_after := v_used_month + v_to_send;
       IF v_total_after > v_limit_plan THEN
@@ -10424,12 +10445,7 @@
     WHERE conta.id = v_conta_id;
 
     IF v_limit_plan IS NOT NULL THEN
-      SELECT COALESCE(COUNT(*), 0)::bigint INTO v_used_month
-      FROM public."SAAS_Detalhes_Disparos" d
-      JOIN public."SAAS_Disparos" h ON h.id = d."idDisparo"
-      WHERE h."contaId" = v_conta_id
-        AND d."dataEnvio" >= GREATEST(v_month_start, (SELECT cr."disparosResetadosEm" FROM public."SAAS_Contas" cr WHERE cr.id = v_conta_id))
-        AND d."dataEnvio" < v_next_month;
+      v_used_month := public.f_disparos_usados_mes(v_conta_id, true);
 
       v_total_after := v_used_month + v_to_send;
       IF v_total_after > v_limit_plan THEN
